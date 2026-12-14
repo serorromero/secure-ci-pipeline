@@ -1,0 +1,9 @@
+.git
+.github
+terraform
+examples
+tests
+docs
+scripts
+*.md
+Makefile
