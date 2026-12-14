@@ -1,6 +1,6 @@
 # Demo service image. Hardened basics Checkov/Trivy check for:
 # pinned base image (no :latest), non-root user, healthcheck, no secrets.
-FROM python:3.12-alpine3.21
+FROM python:3.13-alpine3.23
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -10,7 +10,13 @@ WORKDIR /app
 
 COPY app/main.py ./main.py
 
-RUN addgroup -S app && adduser -S app -G app
+# Patch OS packages at build time so the image scan is not failed by CVEs
+# fixed upstream since the base image was published, and drop the package
+# tooling the runtime does not need (pip/setuptools are a common source of
+# fixable HIGH findings in Python base images).
+RUN apk upgrade --no-cache \
+    && python -m pip uninstall -y pip setuptools wheel \
+    && addgroup -S app && adduser -S app -G app
 USER app
 
 EXPOSE 8080
