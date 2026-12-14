@@ -1,0 +1,29 @@
+# Example: how another repository adopts the secure pipeline.
+# Copy this to .github/workflows/ci.yml in the calling repo.
+#
+# Pin the reusable workflow to a full commit SHA in real use (a branch ref
+# like @main can move under you); @main is shown here so the example stays
+# readable.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pipeline:
+    name: Secure pipeline
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    uses: serorromero/secure-ci-pipeline/.github/workflows/secure-pipeline.yml@main
+    with:
+      image-name: ghcr.io/serorromero/my-service
+      dockerfile: Dockerfile
+      context: .
+      push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}

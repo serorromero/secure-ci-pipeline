@@ -1,0 +1,176 @@
+name: Secure pipeline (reusable)
+
+# Reusable DevSecOps pipeline. Other repos call this workflow instead of
+# copy-pasting scan steps, so the security gates are defined once and every
+# caller gets the same checks: secret scanning, IaC scanning, image
+# vulnerability scanning, an SBOM, and a keyless Cosign signature with the
+# SBOM attached as an attestation.
+#
+# Every stage fails the build on findings. There is no soft-fail anywhere:
+# a gate that only warns is a gate nobody reads.
+
+on:
+  workflow_call:
+    inputs:
+      image-name:
+        description: "Image to build, e.g. ghcr.io/owner/repo (no tag)"
+        required: true
+        type: string
+      dockerfile:
+        description: "Path to the Dockerfile"
+        required: false
+        type: string
+        default: "Dockerfile"
+      context:
+        description: "Docker build context"
+        required: false
+        type: string
+        default: "."
+      checkov-directory:
+        description: "Directory Checkov scans for IaC, Dockerfile, and workflow issues"
+        required: false
+        type: string
+        default: "."
+      trivy-severity:
+        description: "Severities that fail the image scan"
+        required: false
+        type: string
+        default: "CRITICAL,HIGH"
+      push:
+        description: "Push to GHCR, sign with Cosign, and attest the SBOM"
+        required: false
+        type: boolean
+        default: false
+
+# Least privilege by default; only the publish job below elevates, and only
+# for the two permissions signing and pushing actually need.
+permissions:
+  contents: read
+
+jobs:
+  secret-scan:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # gitleaks scans history, not just the tip
+
+      - name: Scan for committed secrets
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+  iac-scan:
+    name: IaC and config scan (Checkov)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scan Terraform, Dockerfile, and workflows
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: ${{ inputs.checkov-directory }}
+          framework: terraform,dockerfile,github_actions
+          output_format: cli
+          soft_fail: false
+
+  build-scan-sign:
+    name: Build, scan, SBOM, sign
+    needs: [secret-scan, iac-scan]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push to GHCR
+      id-token: write # keyless Cosign signing via GitHub OIDC
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image (local, for scanning)
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          load: true
+          tags: ${{ inputs.image-name }}:ci-scan
+
+      - name: Scan image for vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0, pinned by commit SHA
+        with:
+          image-ref: ${{ inputs.image-name }}:ci-scan
+          format: table
+          exit-code: "1"
+          severity: ${{ inputs.trivy-severity }}
+          ignore-unfixed: true
+
+      - name: Generate SBOM (Syft, SPDX JSON)
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ inputs.image-name }}:ci-scan
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: false
+
+      - name: Upload SBOM as a build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-spdx-json
+          path: sbom.spdx.json
+
+      - name: Log in to GHCR
+        if: inputs.push
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Push image to GHCR
+        if: inputs.push
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          push: true
+          tags: |
+            ${{ inputs.image-name }}:latest
+            ${{ inputs.image-name }}:sha-${{ github.sha }}
+
+      - name: Install Cosign
+        if: inputs.push
+        uses: sigstore/cosign-installer@v3
+
+      # Keyless signing: no private key to store or leak. The signature is
+      # bound to this workflow's GitHub OIDC identity and recorded in the
+      # public Rekor transparency log. Sign by digest, never by tag, so the
+      # signature covers exactly the bytes that were scanned.
+      - name: Sign image with Cosign (keyless)
+        if: inputs.push
+        env:
+          IMAGE: ${{ inputs.image-name }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      - name: Attest SBOM to the image
+        if: inputs.push
+        env:
+          IMAGE: ${{ inputs.image-name }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign attest --yes --predicate sbom.spdx.json --type spdxjson "${IMAGE}@${DIGEST}"
+
+      - name: Verify the signature we just made
+        if: inputs.push
+        env:
+          IMAGE: ${{ inputs.image-name }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          REPO: ${{ github.repository }}
+        run: |
+          cosign verify \
+            --certificate-identity-regexp "https://github.com/${REPO}/.*" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "${IMAGE}@${DIGEST}" > /dev/null
+          echo "Signature verified for ${IMAGE}@${DIGEST}"

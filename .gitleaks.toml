@@ -1,0 +1,7 @@
+title = "secure-ci-pipeline gitleaks config"
+
+# Default ruleset, no custom allowlists: this repo should contain nothing
+# that even looks like a secret. If a future false positive appears, add a
+# narrowly scoped allowlist entry here with a comment explaining why.
+[extend]
+useDefault = true

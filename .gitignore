@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+sbom.spdx.json
+sbom-from-attestation.spdx.json
+.terraform/
+*.tfstate
+*.tfstate.backup
